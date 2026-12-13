@@ -16,9 +16,14 @@ import com.example.data.ai.AiCalendarAssistant
 import com.example.data.ai.AiConflictResolution
 import com.example.data.ai.DriveFileInput
 import com.example.data.ai.EmailSnippetInput
+import com.example.data.local.DEVICE_CALENDAR_PREFIX
+import com.example.data.local.DEVICE_EVENT_REMOTE_PREFIX
+import com.example.data.local.DeviceCalendarSnapshot
+import com.example.data.local.DeviceCalendarSyncGateway
 import com.example.data.local.MyCalendarDatabase
 import com.example.data.local.UserPreferencesStore
 import com.example.data.model.CalendarEvent
+import com.example.data.model.CalendarSource
 import com.example.data.model.CalendarTask
 import com.example.data.model.DriveAttachment
 import com.example.data.model.FreeTimeSlot
@@ -70,6 +75,7 @@ class MyCalendarUiRobolectricTest {
         db = MyCalendarDatabase.createInMemory(context)
         spyLauncher = SpyIntegrationLauncher()
         val fakeAi = FakeAiAssistant()
+        val fakeDeviceCalendar = FakeDeviceCalendarSyncGateway()
         val repo = MyCalendarRepository(
             calendarDao = db.calendarDao(),
             taskDao = db.taskDao(),
@@ -79,13 +85,17 @@ class MyCalendarUiRobolectricTest {
             tasksApi = GoogleApiFactory.tasksApi,
             gmailApi = GoogleApiFactory.gmailApi,
             driveApi = GoogleApiFactory.driveApi,
-            aiAssistant = fakeAi
+            aiAssistant = fakeAi,
+            deviceCalendarSync = fakeDeviceCalendar
         )
         viewModel = MyCalendarViewModel(repo, fakeAi, spyLauncher)
         composeTestRule.setContent {
             MyCalendarApp(
                 viewModel = viewModel,
-                onRequestGoogleAuthorization = {}
+                onRequestGoogleAuthorization = {},
+                onConnectOrSyncCalendar = {
+                    viewModel.onDeviceCalendarPermissionChanged(granted = true, triggerSync = true)
+                }
             )
         }
         composeTestRule.waitForIdle()
@@ -144,7 +154,10 @@ class MyCalendarUiRobolectricTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("editor_save_button").performClick()
-        composeTestRule.waitForIdle()
+        composeTestRule.waitUntil(3_000) {
+            composeTestRule.onAllNodesWithTag("editor_save_button").fetchSemanticsNodes().isEmpty() &&
+                composeTestRule.onAllNodesWithText("Product Launch Sync").fetchSemanticsNodes().isNotEmpty()
+        }
 
         // Event should appear in Schedule view (exact title distinguishes card from "Saved ..." Snackbar)
         composeTestRule.onNodeWithText("Product Launch Sync").assertIsDisplayed()
@@ -183,6 +196,9 @@ class MyCalendarUiRobolectricTest {
         composeTestRule.onNodeWithTag("nav_tab_TASKS").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("tasks_screen").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("open_google_tasks_app_button").performClick()
+        assertTrue(spyLauncher.googleTasksLaunched)
 
         composeTestRule.onNodeWithTag("task_title_input").performTextInput("Finalize Q4 OKRs")
         composeTestRule.onNodeWithTag("task_add_button").performClick()
@@ -224,6 +240,57 @@ class MyCalendarUiRobolectricTest {
             .performScrollToNode(hasTestTag("weekly_stacked_chart"))
         composeTestRule.onNodeWithTag("weekly_stacked_chart").assertIsDisplayed()
     }
+
+    @Test
+    fun `cuj4 sync default device google calendar and render synced event`() {
+        composeTestRule.onNodeWithTag("view_chip_SCHEDULE").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("top_google_sync_button").performClick()
+        composeTestRule.waitUntil(3_000) {
+            composeTestRule.onAllNodesWithText("Default Google Standup").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Default Google Standup").assertIsDisplayed()
+    }
+}
+
+private class FakeDeviceCalendarSyncGateway : DeviceCalendarSyncGateway {
+    override fun hasReadPermission(): Boolean = true
+    override fun hasWritePermission(): Boolean = true
+    override fun readCalendarsAndEvents(daysBack: Long, daysAhead: Long): DeviceCalendarSnapshot {
+        val calId = "${DEVICE_CALENDAR_PREFIX}1"
+        val start = LocalDateTime.of(LocalDate.now(), LocalTime.of(11, 0))
+            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        return DeviceCalendarSnapshot(
+            calendars = listOf(
+                CalendarSource(
+                    id = calId,
+                    name = "Primary Google Calendar",
+                    accountEmail = "user@gmail.com",
+                    colorId = "7",
+                    isVisible = true,
+                    isPrimary = true
+                )
+            ),
+            events = listOf(
+                CalendarEvent(
+                    id = "device_ev_101",
+                    remoteId = "${DEVICE_EVENT_REMOTE_PREFIX}101",
+                    calendarId = calId,
+                    title = "Default Google Standup",
+                    description = "Synced from default phone Google Calendar",
+                    startEpochMillis = start,
+                    endEpochMillis = start + 30 * 60_000L
+                )
+            ),
+            primaryAccountEmail = "user@gmail.com"
+        )
+    }
+
+    override fun upsertEvent(event: CalendarEvent, defaultCalendarId: String?): String =
+        "${DEVICE_EVENT_REMOTE_PREFIX}999"
+
+    override fun deleteEvent(remoteId: String): Boolean = true
 }
 
 private class InMemoryPrefsStore : UserPreferencesStore {
@@ -241,6 +308,7 @@ private class SpyIntegrationLauncher : AppIntegrationLauncher {
     var emailLaunched = false
     var alarmLaunched = false
     var dndToggled = false
+    var googleTasksLaunched = false
 
     override fun launchMeet(url: String): Boolean { meetLaunched = true; return true }
     override fun launchMapsDirections(location: String): Boolean { mapsLaunched = true; return true }
@@ -249,6 +317,7 @@ private class SpyIntegrationLauncher : AppIntegrationLauncher {
     override fun launchDialer(phoneNumber: String): Boolean = true
     override fun launchDocumentUrl(url: String): Boolean = true
     override fun launchCreateKeepNote(title: String, body: String): Boolean = true
+    override fun launchGoogleTasksApp(): Boolean { googleTasksLaunched = true; return true }
     override fun launchSetPreEventAlarm(event: CalendarEvent, minutesBefore: Int): Boolean { alarmLaunched = true; return true }
     override fun toggleFocusDnd(enable: Boolean): String { dndToggled = true; return "Focus DND enabled" }
 }

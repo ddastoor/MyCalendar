@@ -113,7 +113,8 @@ import java.util.Locale
 @Composable
 fun MyCalendarApp(
     viewModel: MyCalendarViewModel,
-    onRequestGoogleAuthorization: () -> Unit
+    onRequestGoogleAuthorization: () -> Unit,
+    onConnectOrSyncCalendar: () -> Unit = onRequestGoogleAuthorization
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -163,6 +164,7 @@ fun MyCalendarApp(
                     activeViewMode = state.viewMode,
                     calendars = state.calendars,
                     settings = state.settings,
+                    isCalendarConnected = state.isCalendarConnected,
                     hasActiveGoogleToken = state.hasActiveGoogleToken,
                     isSyncing = state.isSyncing,
                     onSelectViewMode = { mode ->
@@ -173,7 +175,12 @@ fun MyCalendarApp(
                     onToggleCalendarVisibility = { id, visible ->
                         viewModel.toggleCalendarVisibility(id, visible)
                     },
-                    onConnectOrSyncGoogle = {
+                    onConnectOrSyncCalendar = {
+                        scope.launch { drawerState.close() }
+                        if (state.hasActiveGoogleToken) viewModel.syncGoogleWorkspace()
+                        else onConnectOrSyncCalendar()
+                    },
+                    onConnectGoogleWorkspace = {
                         scope.launch { drawerState.close() }
                         if (state.hasActiveGoogleToken) viewModel.syncGoogleWorkspace()
                         else onRequestGoogleAuthorization()
@@ -300,14 +307,14 @@ fun MyCalendarApp(
                                     IconButton(
                                         onClick = {
                                             if (state.hasActiveGoogleToken) viewModel.syncGoogleWorkspace()
-                                            else onRequestGoogleAuthorization()
+                                            else onConnectOrSyncCalendar()
                                         },
                                         modifier = Modifier.testTag("top_google_sync_button")
                                     ) {
                                         Icon(
-                                            imageVector = if (state.hasActiveGoogleToken) Icons.Default.CloudDone else Icons.Default.CloudSync,
-                                            contentDescription = if (state.hasActiveGoogleToken) "Sync Google Calendar" else "Connect Google account",
-                                            tint = if (state.hasActiveGoogleToken) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                            imageVector = if (state.isCalendarConnected) Icons.Default.CloudDone else Icons.Default.CloudSync,
+                                            contentDescription = if (state.isCalendarConnected) "Sync Google Calendar" else "Connect Google Calendar",
+                                            tint = if (state.isCalendarConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
@@ -443,6 +450,8 @@ fun MyCalendarApp(
                                                 events = state.visibleEvents,
                                                 onEventClick = { viewModel.openEventDetail(it.id) },
                                                 onCreateEventClick = { viewModel.openQuickAdd(true) },
+                                                tasks = state.tasks,
+                                                onToggleTask = { viewModel.toggleTaskCompleted(it) },
                                                 modifier = Modifier.weight(1f)
                                             )
                                             CalendarViewMode.DAY -> MultiDayTimeGridView(
@@ -485,8 +494,17 @@ fun MyCalendarApp(
 
                                     AppDestination.TASKS -> TasksScreen(
                                         tasks = state.tasks,
+                                        taskLists = state.taskLists,
+                                        selectedTaskListId = state.selectedTaskListId,
                                         hasGoogleToken = state.hasActiveGoogleToken,
-                                        onCreateTask = { t, n, p, d -> viewModel.createTask(t, n, p, d) },
+                                        isSyncing = state.isSyncing,
+                                        onSelectTaskList = { viewModel.selectTaskList(it) },
+                                        onSyncOrConnectGoogleTasks = {
+                                            if (state.hasActiveGoogleToken) viewModel.syncGoogleTasksOnly()
+                                            else onRequestGoogleAuthorization()
+                                        },
+                                        onOpenGoogleTasksApp = { viewModel.openGoogleTasksApp() },
+                                        onCreateTask = { t, n, p, d, due -> viewModel.createTask(t, n, p, d, dueDate = due) },
                                         onToggleTask = { viewModel.toggleTaskCompleted(it) },
                                         onDeleteTask = { viewModel.deleteTask(it) },
                                         onTimeBlockTask = { viewModel.timeBlockTaskOntoCalendar(it) }

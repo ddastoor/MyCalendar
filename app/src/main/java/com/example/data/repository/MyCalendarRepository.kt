@@ -5,6 +5,9 @@ import com.example.data.ai.AiCalendarAssistant
 import com.example.data.ai.DriveFileInput
 import com.example.data.ai.EmailSnippetInput
 import com.example.data.local.CalendarDao
+import com.example.data.local.DEVICE_CALENDAR_PREFIX
+import com.example.data.local.DEVICE_EVENT_REMOTE_PREFIX
+import com.example.data.local.DeviceCalendarSyncGateway
 import com.example.data.local.MyCalendarDatabase
 import com.example.data.local.TaskDao
 import com.example.data.local.TemplateDao
@@ -38,9 +41,11 @@ import com.example.data.remote.GoogleEventDto
 import com.example.data.remote.GoogleTaskDto
 import com.example.data.remote.GoogleTasksApi
 import com.example.domain.ProductivityEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -49,10 +54,21 @@ import java.util.UUID
 
 private const val TAG = "MyCalendarRepository"
 
+data class GoogleTaskListInfo(
+    val id: String,
+    val title: String
+)
+
+data class GoogleTasksSyncResult(
+    val taskLists: List<GoogleTaskListInfo>,
+    val tasksSynced: Int
+)
+
 data class SyncSummary(
     val calendarsSynced: Int,
     val eventsSynced: Int,
-    val tasksSynced: Int
+    val tasksSynced: Int,
+    val taskLists: List<GoogleTaskListInfo> = emptyList()
 )
 
 class MyCalendarRepository(
@@ -64,7 +80,8 @@ class MyCalendarRepository(
     private val tasksApi: GoogleTasksApi,
     private val gmailApi: GmailApi,
     private val driveApi: GoogleDriveApi,
-    private val aiAssistant: AiCalendarAssistant
+    private val aiAssistant: AiCalendarAssistant,
+    private val deviceCalendarSync: DeviceCalendarSyncGateway? = null
 ) {
     val calendarsFlow: Flow<List<CalendarSource>> =
         calendarDao.observeCalendars().map { list -> list.map { it.toDomain() } }
@@ -136,15 +153,50 @@ class MyCalendarRepository(
             }.onFailure { e ->
                 Log.w(TAG, "Deferred remote sync for event ${saved.id}", e)
             }
+        } else if (deviceCalendarSync?.hasWritePermission() == true) {
+            runCatching {
+                val primaryDeviceCalId = calendarDao.observeCalendars().first()
+                    .firstOrNull { it.id.startsWith(DEVICE_CALENDAR_PREFIX) && it.isPrimary }?.id
+                    ?: calendarDao.observeCalendars().first()
+                        .firstOrNull { it.id.startsWith(DEVICE_CALENDAR_PREFIX) }?.id
+                val deviceRemoteId = withContext(Dispatchers.IO) {
+                    deviceCalendarSync?.upsertEvent(saved, primaryDeviceCalId)
+                }
+                if (!deviceRemoteId.isNullOrBlank()) {
+                    saved = saved.copy(
+                        remoteId = deviceRemoteId,
+                        calendarId = if (saved.calendarId.startsWith(DEVICE_CALENDAR_PREFIX)) {
+                            saved.calendarId
+                        } else {
+                            primaryDeviceCalId ?: saved.calendarId
+                        },
+                        syncState = SyncState.SYNCED
+                    )
+                    calendarDao.upsertEvent(saved.toEntity())
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Deferred device calendar write for event ${saved.id}", e)
+            }
         }
         return saved
     }
 
     suspend fun deleteEvent(event: CalendarEvent, accessToken: String?) {
-        if (!accessToken.isNullOrBlank() && !event.remoteId.isNullOrBlank()) {
+        if (!accessToken.isNullOrBlank() &&
+            !event.remoteId.isNullOrBlank() &&
+            !event.remoteId.startsWith(DEVICE_EVENT_REMOTE_PREFIX)
+        ) {
             runCatching {
                 calendarApi.deleteEvent("Bearer $accessToken", event.calendarId, event.remoteId)
             }.onFailure { Log.w(TAG, "Remote delete failed; removing locally", it) }
+        } else if (event.remoteId?.startsWith(DEVICE_EVENT_REMOTE_PREFIX) == true &&
+            deviceCalendarSync?.hasWritePermission() == true
+        ) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    deviceCalendarSync?.deleteEvent(event.remoteId)
+                }
+            }.onFailure { Log.w(TAG, "Device calendar delete failed; removing locally", it) }
         }
         calendarDao.deleteChecklistForEvent(event.id)
         calendarDao.deleteEventById(event.id)
@@ -212,6 +264,69 @@ class MyCalendarRepository(
         templateDao.deleteTemplateById(templateId)
     }
 
+    // -------------------- Native Android Google Calendar Provider 2-Way Sync --------------------
+
+    suspend fun syncWithDeviceGoogleCalendar(): SyncSummary {
+        val gateway = deviceCalendarSync
+            ?: return SyncSummary(0, 0, 0)
+        if (!gateway.hasReadPermission()) {
+            return SyncSummary(0, 0, 0)
+        }
+
+        val snapshot = withContext(Dispatchers.IO) {
+            gateway.readCalendarsAndEvents(daysBack = 60, daysAhead = 120)
+        }
+
+        val existingCalendars = calendarDao.observeCalendars().first().associateBy { it.id }
+        val mergedCalendars = snapshot.calendars.map { incoming ->
+            val previous = existingCalendars[incoming.id]
+            incoming.copy(isVisible = previous?.isVisible ?: incoming.isVisible)
+        }
+
+        if (mergedCalendars.isNotEmpty()) {
+            // Demote fallback placeholder calendar so the real Google Calendar is primary
+            val localPlaceholder = existingCalendars["personal_local"]
+            if (localPlaceholder != null && localPlaceholder.isPrimary) {
+                calendarDao.upsertCalendar(localPlaceholder.copy(isPrimary = false))
+            }
+            calendarDao.upsertCalendars(mergedCalendars.map { it.toEntity() })
+        }
+
+        val existingEventsById = calendarDao.observeAllEvents().first()
+            .map { it.toDomain() }
+            .associateBy { it.id }
+
+        val mergedEvents = snapshot.events.map { incoming ->
+            val prev = existingEventsById[incoming.id]
+            if (prev != null) {
+                incoming.copy(
+                    energyLevel = prev.energyLevel,
+                    preBufferMinutes = prev.preBufferMinutes,
+                    postBufferMinutes = prev.postBufferMinutes,
+                    prepDocUrl = prev.prepDocUrl,
+                    prepKeepUrl = prev.prepKeepUrl,
+                    attachments = prev.attachments
+                )
+            } else incoming
+        }
+
+        if (mergedEvents.isNotEmpty()) {
+            calendarDao.upsertEvents(mergedEvents.map { it.toEntity() })
+        }
+
+        preferencesStore.updateSettings {
+            it.copy(
+                connectedEmail = snapshot.primaryAccountEmail ?: it.connectedEmail ?: "Phone Google Calendar",
+                lastSyncEpochMillis = System.currentTimeMillis()
+            )
+        }
+        return SyncSummary(
+            calendarsSynced = mergedCalendars.size,
+            eventsSynced = mergedEvents.size,
+            tasksSynced = 0
+        )
+    }
+
     // -------------------- Real Google Calendar & Tasks API Sync --------------------
 
     suspend fun syncWithGoogleWorkspace(accessToken: String, accountEmail: String?): SyncSummary {
@@ -272,30 +387,11 @@ class MyCalendarRepository(
             }
         }
 
-        // 4. Fetch Google Tasks
-        var tasksCount = 0
-        runCatching {
-            val lists = tasksApi.listTaskLists(bearer).items.orEmpty()
-            val primaryListId = lists.firstOrNull()?.id ?: "@default"
-            val remoteTasks = tasksApi.listTasks(bearer, primaryListId).items.orEmpty()
-            val domainTasks = remoteTasks.mapNotNull { dto ->
-                val title = dto.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                CalendarTask(
-                    id = "gtask_${dto.id ?: UUID.randomUUID()}",
-                    remoteId = dto.id,
-                    taskListId = primaryListId,
-                    title = title,
-                    notes = dto.notes.orEmpty(),
-                    dueEpochMillis = dto.due?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() },
-                    isCompleted = dto.status == "completed",
-                    syncState = SyncState.SYNCED
-                )
-            }
-            if (domainTasks.isNotEmpty()) {
-                taskDao.upsertTasks(domainTasks.map { it.toEntity() })
-                tasksCount = domainTasks.size
-            }
+        // 4. Two-way Google Tasks sync (push pending local tasks + pull all Google Task lists)
+        val tasksSync = runCatching {
+            syncGoogleTasksOnly(accessToken)
         }.onFailure { Log.w(TAG, "Tasks API sync warning", it) }
+            .getOrDefault(GoogleTasksSyncResult(emptyList(), 0))
 
         preferencesStore.updateSettings {
             it.copy(
@@ -303,7 +399,81 @@ class MyCalendarRepository(
                 lastSyncEpochMillis = System.currentTimeMillis()
             )
         }
-        return SyncSummary(remoteCalendars.size, eventsCount, tasksCount)
+        return SyncSummary(
+            calendarsSynced = remoteCalendars.size,
+            eventsSynced = eventsCount,
+            tasksSynced = tasksSync.tasksSynced,
+            taskLists = tasksSync.taskLists
+        )
+    }
+
+    suspend fun syncGoogleTasksOnly(accessToken: String): GoogleTasksSyncResult {
+        val bearer = "Bearer $accessToken"
+
+        // 1. Push pending local tasks first so offline additions/completions sync to Google Tasks
+        val pendingTasks = taskDao.getPendingSyncTasks().map { it.toDomain() }
+        for (pending in pendingTasks) {
+            runCatching {
+                val dto = GoogleTaskDto(
+                    title = pending.title,
+                    notes = pending.notes.ifBlank { null },
+                    due = pending.dueEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    status = if (pending.isCompleted) "completed" else "needsAction"
+                )
+                val targetList = pending.taskListId.ifBlank { "@default" }
+                val remote = if (pending.remoteId.isNullOrBlank()) {
+                    tasksApi.createTask(bearer, targetList, dto)
+                } else {
+                    tasksApi.patchTask(bearer, targetList, pending.remoteId, dto)
+                }
+                val synced = pending.copy(
+                    remoteId = remote.id ?: pending.remoteId,
+                    syncState = SyncState.SYNCED
+                )
+                taskDao.upsertTask(synced.toEntity())
+            }.onFailure { Log.w(TAG, "Failed pushing pending task ${pending.id}", it) }
+        }
+
+        // 2. Fetch all Google Task lists & merge tasks while keeping local time-block metadata
+        val rawLists = tasksApi.listTaskLists(bearer).items.orEmpty()
+        val taskLists = rawLists.map {
+            GoogleTaskListInfo(id = it.id, title = it.title?.ifBlank { "My Tasks" } ?: "My Tasks")
+        }.ifEmpty { listOf(GoogleTaskListInfo("@default", "My Tasks")) }
+
+        val existingByRemoteId = taskDao.observeAllTasks().first()
+            .map { it.toDomain() }
+            .filter { !it.remoteId.isNullOrBlank() }
+            .associateBy { it.remoteId!! }
+
+        var totalSynced = 0
+        for (list in taskLists.take(10)) {
+            val remoteTasks = runCatching {
+                tasksApi.listTasks(bearer, list.id).items.orEmpty()
+            }.getOrDefault(emptyList())
+
+            val domainTasks = remoteTasks.mapNotNull { dto ->
+                val title = dto.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val existing = dto.id?.let { existingByRemoteId[it] }
+                CalendarTask(
+                    id = existing?.id ?: "gtask_${list.id}_${dto.id ?: UUID.randomUUID()}",
+                    remoteId = dto.id,
+                    taskListId = list.id,
+                    title = title,
+                    notes = dto.notes.orEmpty(),
+                    dueEpochMillis = dto.due?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() },
+                    isCompleted = dto.status == "completed",
+                    priority = existing?.priority ?: com.example.data.model.TaskPriority.MEDIUM,
+                    estimatedMinutes = existing?.estimatedMinutes ?: 30,
+                    linkedEventId = existing?.linkedEventId,
+                    syncState = SyncState.SYNCED
+                )
+            }
+            if (domainTasks.isNotEmpty()) {
+                taskDao.upsertTasks(domainTasks.map { it.toEntity() })
+                totalSynced += domainTasks.size
+            }
+        }
+        return GoogleTasksSyncResult(taskLists = taskLists, tasksSynced = totalSynced)
     }
 
     private suspend fun pushSingleEventToGoogle(

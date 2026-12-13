@@ -24,6 +24,7 @@ import com.example.data.model.ScannedWorkspaceItem
 import com.example.data.model.TaskPriority
 import com.example.data.model.UserSettings
 import com.example.data.model.WeeklyAnalyticsReport
+import com.example.data.repository.GoogleTaskListInfo
 import com.example.data.repository.MyCalendarRepository
 import com.example.domain.AppIntegrationLauncher
 import com.example.domain.ProductivityEngine
@@ -64,6 +65,8 @@ data class MyCalendarUiState(
     val visibleEvents: List<CalendarEvent> = emptyList(),
     val checklistsByEvent: Map<String, List<PrepChecklistItem>> = emptyMap(),
     val tasks: List<CalendarTask> = emptyList(),
+    val taskLists: List<GoogleTaskListInfo> = listOf(GoogleTaskListInfo("@default", "My Tasks")),
+    val selectedTaskListId: String? = null,
     val templates: List<EventTemplate> = emptyList(),
     val settings: UserSettings = UserSettings(),
     val conflicts: List<ConflictWarning> = emptyList(),
@@ -79,6 +82,7 @@ data class MyCalendarUiState(
     val isSettingsOpen: Boolean = false,
     val isSyncing: Boolean = false,
     val hasActiveGoogleToken: Boolean = false,
+    val hasDeviceCalendarPermission: Boolean = false,
     val briefingState: AiTaskState<String> = AiTaskState.Idle,
     val aiParseState: AiTaskState<ParsedEventDraft> = AiTaskState.Idle,
     val aiConflictState: AiTaskState<List<AiConflictResolution>> = AiTaskState.Idle,
@@ -87,6 +91,9 @@ data class MyCalendarUiState(
     val snackbarMessage: String? = null,
     val undoEventSnapshot: CalendarEvent? = null
 ) {
+    val isCalendarConnected: Boolean
+        get() = hasActiveGoogleToken || hasDeviceCalendarPermission
+
     val selectedEvent: CalendarEvent?
         get() = selectedEventId?.let { id ->
             allEvents.firstOrNull { it.id == id } ?: visibleEvents.firstOrNull { it.id == id }
@@ -120,6 +127,9 @@ class MyCalendarViewModel(
         val isSettingsOpen: Boolean = false,
         val isSyncing: Boolean = false,
         val hasActiveGoogleToken: Boolean = false,
+        val hasDeviceCalendarPermission: Boolean = false,
+        val taskLists: List<GoogleTaskListInfo> = listOf(GoogleTaskListInfo("@default", "My Tasks")),
+        val selectedTaskListId: String? = null,
         val briefingState: AiTaskState<String> = AiTaskState.Idle,
         val aiParseState: AiTaskState<ParsedEventDraft> = AiTaskState.Idle,
         val aiConflictState: AiTaskState<List<AiConflictResolution>> = AiTaskState.Idle,
@@ -191,6 +201,8 @@ class MyCalendarViewModel(
             visibleEvents = expanded,
             checklistsByEvent = data.checklists.groupBy { it.eventId },
             tasks = data.tasks,
+            taskLists = controls.taskLists,
+            selectedTaskListId = controls.selectedTaskListId,
             templates = data.templates,
             settings = settings,
             conflicts = conflicts,
@@ -206,6 +218,7 @@ class MyCalendarViewModel(
             isSettingsOpen = controls.isSettingsOpen,
             isSyncing = controls.isSyncing,
             hasActiveGoogleToken = controls.hasActiveGoogleToken,
+            hasDeviceCalendarPermission = controls.hasDeviceCalendarPermission,
             briefingState = controls.briefingState,
             aiParseState = controls.aiParseState,
             aiConflictState = controls.aiConflictState,
@@ -278,7 +291,44 @@ class MyCalendarViewModel(
         }
     }
 
-    // -------------------- Google OAuth & Live Workspace Sync --------------------
+    // -------------------- Default Phone Google Calendar & OAuth Workspace Sync --------------------
+
+    fun onDeviceCalendarPermissionChanged(granted: Boolean, triggerSync: Boolean = true) {
+        _localState.update { it.copy(hasDeviceCalendarPermission = granted) }
+        if (granted && triggerSync) {
+            syncDeviceGoogleCalendar(silentIfEmpty = false)
+        }
+    }
+
+    fun syncDeviceGoogleCalendar(silentIfEmpty: Boolean = false) {
+        viewModelScope.launch {
+            _localState.update { it.copy(isSyncing = true) }
+            runCatching {
+                repository.syncWithDeviceGoogleCalendar()
+            }.onSuccess { summary ->
+                val message = when {
+                    summary.calendarsSynced > 0 ->
+                        "Synced ${summary.calendarsSynced} Google calendar(s) & ${summary.eventsSynced} events from phone"
+                    silentIfEmpty -> null
+                    else -> "Calendar access granted — no visible calendars found on device."
+                }
+                _localState.update {
+                    it.copy(
+                        isSyncing = false,
+                        snackbarMessage = message ?: it.snackbarMessage
+                    )
+                }
+            }.onFailure { e ->
+                Log.e(TAG, "Device Google Calendar sync failed", e)
+                _localState.update {
+                    it.copy(
+                        isSyncing = false,
+                        snackbarMessage = "Calendar sync failed: ${e.localizedMessage ?: "Please retry"}"
+                    )
+                }
+            }
+        }
+    }
 
     fun onGoogleAuthorized(token: String, email: String?) {
         accessToken = token
@@ -289,7 +339,11 @@ class MyCalendarViewModel(
     fun syncGoogleWorkspace(emailOverride: String? = null) {
         val token = accessToken
         if (token.isNullOrBlank()) {
-            showSnackbar("Connect your Google account first to sync live calendars & tasks.")
+            if (_localState.value.hasDeviceCalendarPermission) {
+                syncDeviceGoogleCalendar()
+            } else {
+                showSnackbar("Connect your Google Calendar first to sync events.")
+            }
             return
         }
         viewModelScope.launch {
@@ -300,7 +354,8 @@ class MyCalendarViewModel(
                 _localState.update {
                     it.copy(
                         isSyncing = false,
-                        snackbarMessage = "Synced ${summary.calendarsSynced} calendars, ${summary.eventsSynced} events & ${summary.tasksSynced} tasks"
+                        taskLists = summary.taskLists.ifEmpty { it.taskLists },
+                        snackbarMessage = "Synced ${summary.calendarsSynced} calendars, ${summary.eventsSynced} events & ${summary.tasksSynced} Google Tasks"
                     )
                 }
             }.onFailure { e ->
@@ -312,6 +367,47 @@ class MyCalendarViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun selectTaskList(listId: String?) {
+        _localState.update { it.copy(selectedTaskListId = listId) }
+    }
+
+    fun syncGoogleTasksOnly() {
+        val token = accessToken
+        if (token.isNullOrBlank()) {
+            showSnackbar("Connect Google Workspace to sync directly with Google Tasks.")
+            return
+        }
+        viewModelScope.launch {
+            _localState.update { it.copy(isSyncing = true) }
+            runCatching {
+                repository.syncGoogleTasksOnly(token)
+            }.onSuccess { result ->
+                _localState.update {
+                    it.copy(
+                        isSyncing = false,
+                        taskLists = result.taskLists.ifEmpty { it.taskLists },
+                        snackbarMessage = "Synced ${result.tasksSynced} task(s) across ${result.taskLists.size} Google Task list(s)"
+                    )
+                }
+            }.onFailure { e ->
+                Log.e(TAG, "Google Tasks sync failed", e)
+                _localState.update {
+                    it.copy(
+                        isSyncing = false,
+                        snackbarMessage = "Google Tasks sync failed: ${e.localizedMessage ?: "Check network"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openGoogleTasksApp() {
+        val opened = launcher.launchGoogleTasksApp()
+        if (!opened) {
+            showSnackbar("Unable to open Google Tasks on this device.")
         }
     }
 
@@ -401,15 +497,17 @@ class MyCalendarViewModel(
         checklistTexts: List<String>? = null,
         requestGoogleMeet: Boolean = false
     ) {
+        _localState.update {
+            it.copy(
+                isEditorOpen = false,
+                editingEvent = null,
+                editingDraft = null
+            )
+        }
         viewModelScope.launch {
             repository.saveEvent(event, checklistTexts, accessToken, requestGoogleMeet)
             _localState.update {
-                it.copy(
-                    isEditorOpen = false,
-                    editingEvent = null,
-                    editingDraft = null,
-                    snackbarMessage = "Saved \"${event.title}\""
-                )
+                it.copy(snackbarMessage = "Saved \"${event.title}\"")
             }
         }
     }
@@ -481,20 +579,32 @@ class MyCalendarViewModel(
 
     // -------------------- Tasks & Time-Blocking --------------------
 
-    fun createTask(title: String, notes: String, priority: TaskPriority, estimatedMinutes: Int) {
+    fun createTask(
+        title: String,
+        notes: String,
+        priority: TaskPriority,
+        estimatedMinutes: Int,
+        dueDate: LocalDate = uiState.value.selectedDate,
+        taskListId: String? = uiState.value.selectedTaskListId
+    ) {
         if (title.isBlank()) return
         viewModelScope.launch {
+            val targetListId = taskListId?.takeIf { it.isNotBlank() }
+                ?: uiState.value.taskLists.firstOrNull()?.id
+                ?: "@default"
             val task = CalendarTask(
                 id = UUID.randomUUID().toString(),
+                taskListId = targetListId,
                 title = title.trim(),
                 notes = notes.trim(),
-                dueEpochMillis = LocalDateTime.of(uiState.value.selectedDate, LocalTime.of(17, 0))
+                dueEpochMillis = LocalDateTime.of(dueDate, LocalTime.of(17, 0))
                     .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(),
                 priority = priority,
                 estimatedMinutes = estimatedMinutes
             )
-            repository.saveTask(task, accessToken)
-            showSnackbar("Task \"${task.title}\" added")
+            val saved = repository.saveTask(task, accessToken)
+            val suffix = if (saved.remoteId != null) " (synced to Google Tasks)" else ""
+            showSnackbar("Task \"${task.title}\" added$suffix")
         }
     }
 

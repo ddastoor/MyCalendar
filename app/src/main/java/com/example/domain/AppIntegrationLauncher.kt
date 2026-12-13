@@ -18,6 +18,7 @@ interface AppIntegrationLauncher {
     fun launchDialer(phoneNumber: String): Boolean
     fun launchDocumentUrl(url: String): Boolean
     fun launchCreateKeepNote(title: String, body: String): Boolean
+    fun launchGoogleTasksApp(): Boolean
     fun launchSetPreEventAlarm(event: CalendarEvent, minutesBefore: Int): Boolean
     fun toggleFocusDnd(enable: Boolean): String
 }
@@ -89,6 +90,14 @@ class AndroidAppIntegrationLauncher(private val context: Context) : AppIntegrati
             putExtra(Intent.EXTRA_TEXT, body)
         }
         return safeStartActivity(Intent.createChooser(intent, "Open in Google Keep or Notes"))
+    }
+
+    override fun launchGoogleTasksApp(): Boolean {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.tasks")
+        if (launchIntent != null && safeStartActivity(launchIntent)) {
+            return true
+        }
+        return safeStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://tasks.google.com/")))
     }
 
     override fun launchSetPreEventAlarm(event: CalendarEvent, minutesBefore: Int): Boolean {

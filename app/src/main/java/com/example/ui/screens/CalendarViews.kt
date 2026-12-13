@@ -62,8 +62,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.times
+import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.material3.Checkbox
+import androidx.compose.ui.text.style.TextDecoration
 import com.example.R
 import com.example.data.model.CalendarEvent
+import com.example.data.model.CalendarTask
 import com.example.data.model.EnergyLevel
 import com.example.data.model.EventType
 import com.example.ui.theme.EnergyLowColor
@@ -73,6 +77,7 @@ import com.example.ui.theme.EventColorPalette
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.NowIndicatorRed
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
@@ -212,12 +217,25 @@ fun ScheduleAgendaView(
     events: List<CalendarEvent>,
     onEventClick: (CalendarEvent) -> Unit,
     onCreateEventClick: () -> Unit,
+    tasks: List<CalendarTask> = emptyList(),
+    onToggleTask: (CalendarTask) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val upcoming = events.filter { !it.startDate().isBefore(selectedDate.minusDays(1)) }
-    val grouped = upcoming.groupBy { it.startDate() }.toSortedMap()
+    val zone = ZoneId.systemDefault()
+    val cutoff = selectedDate.minusDays(1)
+    val upcoming = events.filter { !it.startDate(zone).isBefore(cutoff) }
+    val groupedEvents = upcoming.groupBy { it.startDate(zone) }
+    val groupedTasks = tasks
+        .filter { !it.isCompleted && it.dueEpochMillis != null }
+        .mapNotNull { task ->
+            val dueDate = Instant.ofEpochMilli(task.dueEpochMillis!!).atZone(zone).toLocalDate()
+            if (!dueDate.isBefore(cutoff)) dueDate to task else null
+        }
+        .groupBy({ it.first }, { it.second })
 
-    if (grouped.isEmpty()) {
+    val allDates = (groupedEvents.keys + groupedTasks.keys).toSortedSet()
+
+    if (allDates.isEmpty()) {
         EmptySchedulePlaceholder(
             selectedDate = selectedDate,
             onCreateEventClick = onCreateEventClick,
@@ -233,15 +251,66 @@ fun ScheduleAgendaView(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        grouped.forEach { (date, dayEvents) ->
+        allDates.forEach { date ->
+            val dayTasks = groupedTasks[date].orEmpty()
+            val dayEvents = groupedEvents[date].orEmpty()
             item(key = "header_$date") {
                 DaySectionHeader(date = date)
+            }
+            items(dayTasks, key = { "agenda_task_${it.id}" }) { task ->
+                AgendaTaskChipRow(task = task, onToggle = { onToggleTask(task) })
             }
             items(dayEvents, key = { it.id }) { event ->
                 AgendaEventCard(event = event, onClick = { onEventClick(event) })
             }
         }
         item { Spacer(modifier = Modifier.height(84.dp)) }
+    }
+}
+
+@Composable
+private fun AgendaTaskChipRow(
+    task: CalendarTask,
+    onToggle: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("agenda_task_${task.id}")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = task.isCompleted,
+                onCheckedChange = { onToggle() }
+            )
+            Icon(
+                imageVector = Icons.Default.TaskAlt,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Google Task • ~${task.estimatedMinutes}m",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                )
+            }
+        }
     }
 }
 

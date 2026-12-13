@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -8,11 +9,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.example.data.ai.FirebaseAiSchedulerService
 import com.example.data.ai.configureAppCheck
+import com.example.data.local.AndroidDeviceCalendarSyncManager
 import com.example.data.local.MyCalendarDatabase
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.remote.GoogleApiFactory
@@ -28,6 +31,10 @@ class MainActivity : ComponentActivity() {
 
     private val authManager = PlayServicesGoogleAuthManager()
 
+    private val deviceCalendarSync by lazy {
+        AndroidDeviceCalendarSyncManager(applicationContext)
+    }
+
     private val calendarViewModel: MyCalendarViewModel by lazy {
         val db = MyCalendarDatabase.getInstance(applicationContext)
         val prefs = UserPreferencesRepository(applicationContext)
@@ -41,7 +48,8 @@ class MainActivity : ComponentActivity() {
             tasksApi = GoogleApiFactory.tasksApi,
             gmailApi = GoogleApiFactory.gmailApi,
             driveApi = GoogleApiFactory.driveApi,
-            aiAssistant = aiService
+            aiAssistant = aiService,
+            deviceCalendarSync = deviceCalendarSync
         )
         val launcher = AndroidAppIntegrationLauncher(applicationContext)
         ViewModelProvider(
@@ -66,6 +74,37 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val scope = rememberCoroutineScope()
+
+            // Automatically sync the phone's default Google Calendar on startup if permission is granted
+            LaunchedEffect(Unit) {
+                val hasRead = deviceCalendarSync.hasReadPermission()
+                calendarViewModel.onDeviceCalendarPermissionChanged(
+                    granted = hasRead,
+                    triggerSync = hasRead
+                )
+            }
+
+            val calendarPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) { permissions ->
+                val readGranted = permissions[Manifest.permission.READ_CALENDAR] == true ||
+                    deviceCalendarSync.hasReadPermission()
+                if (readGranted) {
+                    calendarViewModel.onDeviceCalendarPermissionChanged(
+                        granted = true,
+                        triggerSync = true
+                    )
+                } else {
+                    calendarViewModel.onDeviceCalendarPermissionChanged(
+                        granted = false,
+                        triggerSync = false
+                    )
+                    calendarViewModel.showSnackbar(
+                        "Allow Calendar access to sync your default Google Calendar."
+                    )
+                }
+            }
+
             val authConsentLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.StartIntentSenderForResult()
             ) { activityResult ->
@@ -80,12 +119,32 @@ class MainActivity : ComponentActivity() {
                         is GoogleAuthResult.NeedsConsent -> Unit
                     }
                 } else {
-                    calendarViewModel.showSnackbar("Google Calendar authorization was cancelled.")
+                    val detail = activityResult.data?.let {
+                        (authManager.parseAuthorizationResult(this, it) as? GoogleAuthResult.Error)?.message
+                    }
+                    calendarViewModel.showSnackbar(
+                        detail ?: "Google Workspace OAuth was cancelled. Use Sync Google Calendar to sync your phone's default Google Calendar directly."
+                    )
                 }
             }
 
             MyCalendarApp(
                 viewModel = calendarViewModel,
+                onConnectOrSyncCalendar = {
+                    if (deviceCalendarSync.hasReadPermission()) {
+                        calendarViewModel.onDeviceCalendarPermissionChanged(
+                            granted = true,
+                            triggerSync = true
+                        )
+                    } else {
+                        calendarPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_CALENDAR,
+                                Manifest.permission.WRITE_CALENDAR
+                            )
+                        )
+                    }
+                },
                 onRequestGoogleAuthorization = {
                     scope.launch {
                         when (val result = authManager.requestAuthorization(this@MainActivity)) {

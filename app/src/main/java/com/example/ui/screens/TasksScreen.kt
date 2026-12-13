@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,20 +14,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,14 +50,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CalendarTask
+import com.example.data.model.SyncState
 import com.example.data.model.TaskPriority
+import com.example.data.repository.GoogleTaskListInfo
 import com.example.ui.theme.MonoTimeStyle
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val TASK_DUE_FMT = DateTimeFormatter.ofPattern("MMM d")
 
 @Composable
 fun TasksScreen(
     tasks: List<CalendarTask>,
+    taskLists: List<GoogleTaskListInfo>,
+    selectedTaskListId: String?,
     hasGoogleToken: Boolean,
-    onCreateTask: (String, String, TaskPriority, Int) -> Unit,
+    isSyncing: Boolean,
+    onSelectTaskList: (String?) -> Unit,
+    onSyncOrConnectGoogleTasks: () -> Unit,
+    onOpenGoogleTasksApp: () -> Unit,
+    onCreateTask: (String, String, TaskPriority, Int, LocalDate) -> Unit,
     onToggleTask: (CalendarTask) -> Unit,
     onDeleteTask: (CalendarTask) -> Unit,
     onTimeBlockTask: (CalendarTask) -> Unit,
@@ -60,9 +81,15 @@ fun TasksScreen(
     var notes by remember { mutableStateOf("") }
     var priority by remember { mutableStateOf(TaskPriority.MEDIUM) }
     var duration by remember { mutableIntStateOf(30) }
+    var dueOffsetDays by remember { mutableIntStateOf(0) }
 
-    val openTasks = tasks.filter { !it.isCompleted }
-    val doneTasks = tasks.filter { it.isCompleted }
+    val filteredTasks = if (selectedTaskListId == null) {
+        tasks
+    } else {
+        tasks.filter { it.taskListId == selectedTaskListId }
+    }
+    val openTasks = filteredTasks.filter { !it.isCompleted }
+    val doneTasks = filteredTasks.filter { it.isCompleted }
 
     LazyColumn(
         modifier = modifier
@@ -79,22 +106,91 @@ fun TasksScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.TaskAlt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Icon(
+                            imageVector = if (hasGoogleToken) Icons.Default.CloudDone else Icons.Default.TaskAlt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Google Tasks & Action Queue", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = if (hasGoogleToken) "Two-way synced with Google Tasks" else "Saved locally — connect Google to sync Tasks",
+                                text = if (hasGoogleToken) {
+                                    "Two-way synced with Google Tasks (${taskLists.size} list${if (taskLists.size == 1) "" else "s"})"
+                                } else {
+                                    "Connect Google Tasks for 2-way cloud sync or open the Google Tasks app"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onSyncOrConnectGoogleTasks,
+                            enabled = !isSyncing,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tasks_sync_google_button")
+                        ) {
+                            Icon(
+                                imageVector = if (hasGoogleToken) Icons.Default.CloudDone else Icons.Default.CloudSync,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                when {
+                                    isSyncing -> "Syncing..."
+                                    hasGoogleToken -> "Sync Tasks"
+                                    else -> "Connect Tasks"
+                                }
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenGoogleTasksApp,
+                            modifier = Modifier.testTag("open_google_tasks_app_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Google Tasks")
+                        }
+                    }
+
+                    if (taskLists.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = selectedTaskListId == null,
+                                onClick = { onSelectTaskList(null) },
+                                label = { Text("All Lists") }
+                            )
+                            taskLists.forEach { list ->
+                                FilterChip(
+                                    selected = selectedTaskListId == list.id,
+                                    onClick = { onSelectTaskList(list.id) },
+                                    label = { Text(list.title) }
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = title,
                         onValueChange = { title = it },
-                        label = { Text("Add a task to complete or time-block") },
+                        label = { Text("Add a Google Task to complete or time-block") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -109,7 +205,19 @@ fun TasksScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0 to "Due Today", 1 to "Tomorrow", 7 to "Next Week").forEach { (offset, label) ->
+                            FilterChip(
+                                selected = dueOffsetDays == offset,
+                                onClick = { dueOffsetDays = offset },
+                                label = { Text(label) }
+                            )
+                        }
                         TaskPriority.entries.forEach { p ->
                             FilterChip(
                                 selected = priority == p,
@@ -136,7 +244,8 @@ fun TasksScreen(
                         Button(
                             onClick = {
                                 if (title.isNotBlank()) {
-                                    onCreateTask(title, notes, priority, duration)
+                                    val dueDate = LocalDate.now().plusDays(dueOffsetDays.toLong())
+                                    onCreateTask(title, notes, priority, duration, dueDate)
                                     title = ""
                                     notes = ""
                                 }
@@ -173,7 +282,7 @@ fun TasksScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text("No open tasks", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Add tasks above and tap Time-Block to automatically schedule them into your next free focus window.",
+                            "Add tasks above to see them right in your Calendar Agenda, sync with Google Tasks, or time-block them into your next free focus window.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -221,6 +330,14 @@ private fun TaskRowCard(
     onDelete: () -> Unit,
     onTimeBlock: () -> Unit
 ) {
+    val dueLabel = task.dueEpochMillis?.let {
+        val d = Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+        "Due ${d.format(TASK_DUE_FMT)}"
+    }
+    val syncBadge = if (task.syncState == SyncState.SYNCED && task.remoteId != null) {
+        "Google Tasks"
+    } else null
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -250,9 +367,14 @@ private fun TaskRowCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    val metaParts = buildList {
+                        add("${task.priority.label} • ~${task.estimatedMinutes}m")
+                        if (dueLabel != null) add(dueLabel)
+                        if (task.linkedEventId != null) add("Scheduled")
+                        if (syncBadge != null) add(syncBadge)
+                    }
                     Text(
-                        text = "${task.priority.label} priority • ~${task.estimatedMinutes}m" +
-                            if (task.linkedEventId != null) " • Scheduled" else "",
+                        text = metaParts.joinToString(" • "),
                         style = MonoTimeStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -37,6 +37,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -62,11 +63,13 @@ fun CalendarNavigationDrawerContent(
     activeViewMode: CalendarViewMode,
     calendars: List<CalendarSource>,
     settings: UserSettings,
+    isCalendarConnected: Boolean,
     hasActiveGoogleToken: Boolean,
     isSyncing: Boolean,
     onSelectViewMode: (CalendarViewMode) -> Unit,
     onToggleCalendarVisibility: (String, Boolean) -> Unit,
-    onConnectOrSyncGoogle: () -> Unit,
+    onConnectOrSyncCalendar: () -> Unit,
+    onConnectGoogleWorkspace: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     ModalDrawerSheet(modifier = Modifier.testTag("calendar_nav_drawer")) {
@@ -99,7 +102,7 @@ fun CalendarNavigationDrawerContent(
                 }
             }
 
-            // Google Workspace Connection Card
+            // Google Calendar & Workspace Connection Card
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
@@ -110,18 +113,22 @@ fun CalendarNavigationDrawerContent(
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (hasActiveGoogleToken) Icons.Default.CloudDone else Icons.Default.CloudSync,
+                            imageVector = if (isCalendarConnected) Icons.Default.CloudDone else Icons.Default.CloudSync,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (hasActiveGoogleToken) "Google Workspace Connected" else "Connect Google Account",
+                                text = when {
+                                    hasActiveGoogleToken -> "Google Workspace Connected"
+                                    isCalendarConnected -> "Google Calendar Connected"
+                                    else -> "Connect Google Calendar"
+                                },
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = settings.connectedEmail ?: "Sync Calendar, Tasks, Gmail & Drive",
+                                text = settings.connectedEmail ?: "Sync your phone's default Google Calendar",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -140,7 +147,7 @@ fun CalendarNavigationDrawerContent(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
-                        onClick = onConnectOrSyncGoogle,
+                        onClick = onConnectOrSyncCalendar,
                         enabled = !isSyncing,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -149,10 +156,22 @@ fun CalendarNavigationDrawerContent(
                         Text(
                             when {
                                 isSyncing -> "Syncing..."
-                                hasActiveGoogleToken -> "Sync Now"
-                                else -> "Connect Google Calendar"
+                                isCalendarConnected -> "Sync Google Calendar Now"
+                                else -> "Connect Default Google Calendar"
                             }
                         )
+                    }
+                    if (!hasActiveGoogleToken) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = onConnectGoogleWorkspace,
+                            enabled = !isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("drawer_workspace_oauth_button")
+                        ) {
+                            Text("Connect Gmail, Drive & Tasks")
+                        }
                     }
                 }
             }
