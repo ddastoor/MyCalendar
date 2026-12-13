@@ -18,6 +18,7 @@ import com.example.data.ai.DriveFileInput
 import com.example.data.ai.EmailSnippetInput
 import com.example.data.local.DEVICE_CALENDAR_PREFIX
 import com.example.data.local.DEVICE_EVENT_REMOTE_PREFIX
+import com.example.data.local.DeviceCalendarAccount
 import com.example.data.local.DeviceCalendarSnapshot
 import com.example.data.local.DeviceCalendarSyncGateway
 import com.example.data.local.MyCalendarDatabase
@@ -94,7 +95,11 @@ class MyCalendarUiRobolectricTest {
                 viewModel = viewModel,
                 onRequestGoogleAuthorization = {},
                 onConnectOrSyncCalendar = {
-                    viewModel.onDeviceCalendarPermissionChanged(granted = true, triggerSync = true)
+                    viewModel.onDeviceCalendarPermissionChanged(
+                        granted = true,
+                        triggerSync = false,
+                        promptAccountPicker = true
+                    )
                 }
             )
         }
@@ -242,48 +247,116 @@ class MyCalendarUiRobolectricTest {
     }
 
     @Test
-    fun `cuj4 sync default device google calendar and render synced event`() {
+    fun `cuj4 connect opens multi account picker and syncs only selected accounts`() {
         composeTestRule.onNodeWithTag("view_chip_SCHEDULE").performClick()
         composeTestRule.waitForIdle()
 
+        // Tapping Connect opens the Google Account Picker showing both accounts on the phone
         composeTestRule.onNodeWithTag("top_google_sync_button").performClick()
         composeTestRule.waitUntil(3_000) {
-            composeTestRule.onAllNodesWithText("Default Google Standup").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithTag("account_picker_dialog").fetchSemanticsNodes().isNotEmpty()
         }
-        composeTestRule.onNodeWithText("Default Google Standup").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("account_picker_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("account_row_dinshaw77@gmail.com").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("account_row_work@company.com").assertIsDisplayed()
+
+        // Uncheck personal account so ONLY work@company.com is synced
+        composeTestRule.onNodeWithTag("account_row_dinshaw77@gmail.com").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("account_picker_confirm_button").performClick()
+
+        composeTestRule.waitUntil(3_000) {
+            composeTestRule.onAllNodesWithText("Work Quarterly Review").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Work Quarterly Review").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodesWithText("Personal Dentist Visit").fetchSemanticsNodes().isEmpty()
+        )
+    }
+
+    @Test
+    fun `cuj5 oauth signing mismatch displays actionable diagnostic dialog`() {
+        viewModel.showOAuthSigningDiagnostic(
+            statusCode = 8,
+            actualSha1 = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44",
+            expectedSha1 = "E2:A7:EB:C7:6C:16:7B:32:1D:A1:F4:76:23:DE:91:30:3F:C2:A7:89"
+        )
+        composeTestRule.waitUntil(3_000) {
+            composeTestRule.onAllNodesWithTag("oauth_signing_diagnostic_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithTag("oauth_signing_diagnostic_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("DEBUG_KEYSTORE_BASE64", substring = true).assertIsDisplayed()
     }
 }
 
 private class FakeDeviceCalendarSyncGateway : DeviceCalendarSyncGateway {
     override fun hasReadPermission(): Boolean = true
     override fun hasWritePermission(): Boolean = true
-    override fun readCalendarsAndEvents(daysBack: Long, daysAhead: Long): DeviceCalendarSnapshot {
-        val calId = "${DEVICE_CALENDAR_PREFIX}1"
-        val start = LocalDateTime.of(LocalDate.now(), LocalTime.of(11, 0))
-            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    override fun discoverAccounts(): List<DeviceCalendarAccount> = listOf(
+        DeviceCalendarAccount("dinshaw77@gmail.com", "com.google", calendarCount = 2, isGoogle = true),
+        DeviceCalendarAccount("work@company.com", "com.google", calendarCount = 1, isGoogle = true)
+    )
+
+    override fun readCalendarsAndEvents(
+        allowedAccounts: Set<String>?,
+        primaryAccount: String?,
+        daysBack: Long,
+        daysAhead: Long
+    ): DeviceCalendarSnapshot {
+        val zone = ZoneId.systemDefault()
+        val cal1 = CalendarSource(
+            id = "${DEVICE_CALENDAR_PREFIX}1",
+            name = "Personal Google Calendar",
+            accountEmail = "dinshaw77@gmail.com",
+            colorId = "7",
+            isVisible = true,
+            isPrimary = primaryAccount == null || primaryAccount.equals("dinshaw77@gmail.com", true)
+        )
+        val cal2 = CalendarSource(
+            id = "${DEVICE_CALENDAR_PREFIX}2",
+            name = "Work Google Calendar",
+            accountEmail = "work@company.com",
+            colorId = "9",
+            isVisible = true,
+            isPrimary = primaryAccount?.equals("work@company.com", true) == true
+        )
+        val allCals = listOf(cal1, cal2).filter { cal ->
+            allowedAccounts == null || allowedAccounts.isEmpty() ||
+                allowedAccounts.any { it.equals(cal.accountEmail, ignoreCase = true) }
+        }
+        val calIds = allCals.map { it.id }.toSet()
+
+        val start1 = LocalDateTime.of(LocalDate.now(), LocalTime.of(10, 0))
+            .atZone(zone).toInstant().toEpochMilli()
+        val start2 = LocalDateTime.of(LocalDate.now(), LocalTime.of(14, 0))
+            .atZone(zone).toInstant().toEpochMilli()
+
+        val allEvents = listOf(
+            CalendarEvent(
+                id = "device_ev_101",
+                remoteId = "${DEVICE_EVENT_REMOTE_PREFIX}101",
+                calendarId = cal1.id,
+                title = "Personal Dentist Visit",
+                description = "From dinshaw77@gmail.com",
+                startEpochMillis = start1,
+                endEpochMillis = start1 + 45 * 60_000L
+            ),
+            CalendarEvent(
+                id = "device_ev_202",
+                remoteId = "${DEVICE_EVENT_REMOTE_PREFIX}202",
+                calendarId = cal2.id,
+                title = "Work Quarterly Review",
+                description = "From work@company.com",
+                startEpochMillis = start2,
+                endEpochMillis = start2 + 60 * 60_000L
+            )
+        ).filter { it.calendarId in calIds }
+
         return DeviceCalendarSnapshot(
-            calendars = listOf(
-                CalendarSource(
-                    id = calId,
-                    name = "Primary Google Calendar",
-                    accountEmail = "user@gmail.com",
-                    colorId = "7",
-                    isVisible = true,
-                    isPrimary = true
-                )
-            ),
-            events = listOf(
-                CalendarEvent(
-                    id = "device_ev_101",
-                    remoteId = "${DEVICE_EVENT_REMOTE_PREFIX}101",
-                    calendarId = calId,
-                    title = "Default Google Standup",
-                    description = "Synced from default phone Google Calendar",
-                    startEpochMillis = start,
-                    endEpochMillis = start + 30 * 60_000L
-                )
-            ),
-            primaryAccountEmail = "user@gmail.com"
+            calendars = allCals,
+            events = allEvents,
+            primaryAccountEmail = primaryAccount ?: allCals.firstOrNull()?.accountEmail
         )
     }
 

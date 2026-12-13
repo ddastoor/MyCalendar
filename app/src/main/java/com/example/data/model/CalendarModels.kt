@@ -198,6 +198,7 @@ data class UserSettings(
     val dynamicColorEnabled: Boolean = true,
     val autoFocusDnd: Boolean = true,
     val connectedEmail: String? = null,
+    val selectedCalendarAccounts: Set<String> = emptySet(),
     val lastSyncEpochMillis: Long? = null
 )
 

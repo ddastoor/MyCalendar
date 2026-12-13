@@ -7,6 +7,7 @@ import com.example.data.ai.EmailSnippetInput
 import com.example.data.local.CalendarDao
 import com.example.data.local.DEVICE_CALENDAR_PREFIX
 import com.example.data.local.DEVICE_EVENT_REMOTE_PREFIX
+import com.example.data.local.DeviceCalendarAccount
 import com.example.data.local.DeviceCalendarSyncGateway
 import com.example.data.local.MyCalendarDatabase
 import com.example.data.local.TaskDao
@@ -266,35 +267,63 @@ class MyCalendarRepository(
 
     // -------------------- Native Android Google Calendar Provider 2-Way Sync --------------------
 
-    suspend fun syncWithDeviceGoogleCalendar(): SyncSummary {
+    suspend fun discoverDeviceCalendarAccounts(): List<DeviceCalendarAccount> {
+        val gateway = deviceCalendarSync ?: return emptyList()
+        if (!gateway.hasReadPermission()) return emptyList()
+        return withContext(Dispatchers.IO) {
+            gateway.discoverAccounts()
+        }
+    }
+
+    suspend fun syncWithDeviceGoogleCalendar(
+        selectedAccounts: Set<String>? = null,
+        primaryAccount: String? = null
+    ): SyncSummary {
         val gateway = deviceCalendarSync
             ?: return SyncSummary(0, 0, 0)
         if (!gateway.hasReadPermission()) {
             return SyncSummary(0, 0, 0)
         }
 
+        val currentSettings = preferencesStore.settingsFlow.first()
+        val effectiveAccounts = selectedAccounts?.takeIf { it.isNotEmpty() }
+            ?: currentSettings.selectedCalendarAccounts.takeIf { it.isNotEmpty() }
+        val effectivePrimary = primaryAccount
+            ?: currentSettings.connectedEmail?.takeIf {
+                effectiveAccounts == null || effectiveAccounts.any { acc -> acc.equals(it, ignoreCase = true) }
+            }
+            ?: effectiveAccounts?.firstOrNull()
+
         val snapshot = withContext(Dispatchers.IO) {
-            gateway.readCalendarsAndEvents(daysBack = 60, daysAhead = 120)
+            gateway.readCalendarsAndEvents(
+                allowedAccounts = effectiveAccounts,
+                primaryAccount = effectivePrimary,
+                daysBack = 60,
+                daysAhead = 120
+            )
         }
 
         val existingCalendars = calendarDao.observeCalendars().first().associateBy { it.id }
+        val existingEventsById = calendarDao.observeAllEvents().first()
+            .map { it.toDomain() }
+            .associateBy { it.id }
+
         val mergedCalendars = snapshot.calendars.map { incoming ->
             val previous = existingCalendars[incoming.id]
             incoming.copy(isVisible = previous?.isVisible ?: incoming.isVisible)
         }
 
+        // Cleanly replace synced device calendars/events so unchecked accounts disappear immediately
+        calendarDao.deleteAllDeviceCalendars()
+        calendarDao.deleteAllDeviceEvents()
+
         if (mergedCalendars.isNotEmpty()) {
-            // Demote fallback placeholder calendar so the real Google Calendar is primary
             val localPlaceholder = existingCalendars["personal_local"]
             if (localPlaceholder != null && localPlaceholder.isPrimary) {
                 calendarDao.upsertCalendar(localPlaceholder.copy(isPrimary = false))
             }
             calendarDao.upsertCalendars(mergedCalendars.map { it.toEntity() })
         }
-
-        val existingEventsById = calendarDao.observeAllEvents().first()
-            .map { it.toDomain() }
-            .associateBy { it.id }
 
         val mergedEvents = snapshot.events.map { incoming ->
             val prev = existingEventsById[incoming.id]
@@ -314,9 +343,17 @@ class MyCalendarRepository(
             calendarDao.upsertEvents(mergedEvents.map { it.toEntity() })
         }
 
+        val syncedAccountNames = effectiveAccounts
+            ?: mergedCalendars.map { it.accountEmail }.filter { it.isNotBlank() }.toSet()
+        val displayAccount = effectivePrimary
+            ?: snapshot.primaryAccountEmail
+            ?: syncedAccountNames.firstOrNull()
+            ?: "Phone Google Calendar"
+
         preferencesStore.updateSettings {
             it.copy(
-                connectedEmail = snapshot.primaryAccountEmail ?: it.connectedEmail ?: "Phone Google Calendar",
+                connectedEmail = displayAccount,
+                selectedCalendarAccounts = syncedAccountNames,
                 lastSyncEpochMillis = System.currentTimeMillis()
             )
         }

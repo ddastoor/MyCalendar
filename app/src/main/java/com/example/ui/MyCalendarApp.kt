@@ -94,6 +94,8 @@ import com.example.data.model.ThemeMode
 import com.example.ui.components.CalendarNavigationDrawerContent
 import com.example.ui.components.EventDetailSheet
 import com.example.ui.components.EventEditorSheet
+import com.example.ui.components.GoogleAccountPickerDialog
+import com.example.ui.components.OAuthSigningDiagnosticDialog
 import com.example.ui.components.QuickAddAndTemplatesSheet
 import com.example.ui.components.SettingsModalSheet
 import com.example.ui.screens.InsightsScreen
@@ -619,6 +621,25 @@ fun MyCalendarApp(
                         settings = state.settings,
                         onDismiss = { viewModel.openSettings(false) },
                         onUpdateSettings = { transform -> viewModel.updateUserSettings(transform) }
+                    )
+                }
+
+                if (state.isAccountPickerOpen && state.availableDeviceAccounts.isNotEmpty()) {
+                    GoogleAccountPickerDialog(
+                        accounts = state.availableDeviceAccounts,
+                        currentlySelected = state.settings.selectedCalendarAccounts,
+                        currentPrimary = state.settings.connectedEmail,
+                        onDismiss = { viewModel.dismissAccountPicker() },
+                        onConfirm = { selected, primary ->
+                            viewModel.confirmSelectedCalendarAccounts(selected, primary)
+                        }
+                    )
+                }
+
+                state.oauthDiagnostic?.let { diag ->
+                    OAuthSigningDiagnosticDialog(
+                        diagnostic = diag,
+                        onDismiss = { viewModel.dismissOAuthDiagnostic() }
                     )
                 }
             }

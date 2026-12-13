@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.AiCalendarAssistant
 import com.example.data.ai.AiConflictResolution
+import com.example.data.local.DeviceCalendarAccount
 import com.example.data.model.AppDestination
 import com.example.data.model.Attendee
 import com.example.data.model.CalendarEvent
@@ -53,6 +54,12 @@ sealed interface AiTaskState<out T> {
     data class Error(val message: String) : AiTaskState<Nothing>
 }
 
+data class OAuthSigningDiagnostic(
+    val statusCode: Int,
+    val actualSha1: String,
+    val expectedSha1: String
+)
+
 data class MyCalendarUiState(
     val activeDestination: AppDestination = AppDestination.CALENDAR,
     val viewMode: CalendarViewMode = CalendarViewMode.DAY,
@@ -83,6 +90,9 @@ data class MyCalendarUiState(
     val isSyncing: Boolean = false,
     val hasActiveGoogleToken: Boolean = false,
     val hasDeviceCalendarPermission: Boolean = false,
+    val availableDeviceAccounts: List<DeviceCalendarAccount> = emptyList(),
+    val isAccountPickerOpen: Boolean = false,
+    val oauthDiagnostic: OAuthSigningDiagnostic? = null,
     val briefingState: AiTaskState<String> = AiTaskState.Idle,
     val aiParseState: AiTaskState<ParsedEventDraft> = AiTaskState.Idle,
     val aiConflictState: AiTaskState<List<AiConflictResolution>> = AiTaskState.Idle,
@@ -128,6 +138,9 @@ class MyCalendarViewModel(
         val isSyncing: Boolean = false,
         val hasActiveGoogleToken: Boolean = false,
         val hasDeviceCalendarPermission: Boolean = false,
+        val availableDeviceAccounts: List<DeviceCalendarAccount> = emptyList(),
+        val isAccountPickerOpen: Boolean = false,
+        val oauthDiagnostic: OAuthSigningDiagnostic? = null,
         val taskLists: List<GoogleTaskListInfo> = listOf(GoogleTaskListInfo("@default", "My Tasks")),
         val selectedTaskListId: String? = null,
         val briefingState: AiTaskState<String> = AiTaskState.Idle,
@@ -219,6 +232,9 @@ class MyCalendarViewModel(
             isSyncing = controls.isSyncing,
             hasActiveGoogleToken = controls.hasActiveGoogleToken,
             hasDeviceCalendarPermission = controls.hasDeviceCalendarPermission,
+            availableDeviceAccounts = controls.availableDeviceAccounts,
+            isAccountPickerOpen = controls.isAccountPickerOpen,
+            oauthDiagnostic = controls.oauthDiagnostic,
             briefingState = controls.briefingState,
             aiParseState = controls.aiParseState,
             aiConflictState = controls.aiConflictState,
@@ -293,24 +309,99 @@ class MyCalendarViewModel(
 
     // -------------------- Default Phone Google Calendar & OAuth Workspace Sync --------------------
 
-    fun onDeviceCalendarPermissionChanged(granted: Boolean, triggerSync: Boolean = true) {
+    fun onDeviceCalendarPermissionChanged(
+        granted: Boolean,
+        triggerSync: Boolean = true,
+        promptAccountPicker: Boolean = false
+    ) {
         _localState.update { it.copy(hasDeviceCalendarPermission = granted) }
-        if (granted && triggerSync) {
-            syncDeviceGoogleCalendar(silentIfEmpty = false)
+        if (!granted) return
+        if (promptAccountPicker) {
+            openDeviceAccountPicker()
+        } else if (triggerSync) {
+            viewModelScope.launch {
+                val accounts = repository.discoverDeviceCalendarAccounts()
+                _localState.update { it.copy(availableDeviceAccounts = accounts) }
+                val savedSelection = uiState.value.settings.selectedCalendarAccounts
+                if (savedSelection.isEmpty() && accounts.size > 1) {
+                    _localState.update { it.copy(isAccountPickerOpen = true) }
+                } else {
+                    syncDeviceGoogleCalendar(
+                        selectedAccounts = savedSelection.takeIf { it.isNotEmpty() },
+                        silentIfEmpty = true
+                    )
+                }
+            }
         }
     }
 
-    fun syncDeviceGoogleCalendar(silentIfEmpty: Boolean = false) {
+    fun openDeviceAccountPicker() {
+        viewModelScope.launch {
+            val accounts = repository.discoverDeviceCalendarAccounts()
+            if (accounts.isEmpty()) {
+                syncDeviceGoogleCalendar(silentIfEmpty = false)
+            } else {
+                _localState.update {
+                    it.copy(
+                        availableDeviceAccounts = accounts,
+                        isAccountPickerOpen = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissAccountPicker() {
+        _localState.update { it.copy(isAccountPickerOpen = false) }
+    }
+
+    fun confirmSelectedCalendarAccounts(selectedAccounts: Set<String>, primaryAccount: String?) {
+        if (selectedAccounts.isEmpty()) {
+            showSnackbar("Select at least one account to sync.")
+            return
+        }
+        _localState.update { it.copy(isAccountPickerOpen = false) }
+        syncDeviceGoogleCalendar(
+            selectedAccounts = selectedAccounts,
+            primaryAccount = primaryAccount,
+            silentIfEmpty = false
+        )
+    }
+
+    fun showOAuthSigningDiagnostic(statusCode: Int, actualSha1: String, expectedSha1: String) {
+        _localState.update {
+            it.copy(
+                oauthDiagnostic = OAuthSigningDiagnostic(
+                    statusCode = statusCode,
+                    actualSha1 = actualSha1,
+                    expectedSha1 = expectedSha1
+                )
+            )
+        }
+    }
+
+    fun dismissOAuthDiagnostic() {
+        _localState.update { it.copy(oauthDiagnostic = null) }
+    }
+
+    fun syncDeviceGoogleCalendar(
+        selectedAccounts: Set<String>? = null,
+        primaryAccount: String? = null,
+        silentIfEmpty: Boolean = false
+    ) {
         viewModelScope.launch {
             _localState.update { it.copy(isSyncing = true) }
             runCatching {
-                repository.syncWithDeviceGoogleCalendar()
+                repository.syncWithDeviceGoogleCalendar(
+                    selectedAccounts = selectedAccounts,
+                    primaryAccount = primaryAccount
+                )
             }.onSuccess { summary ->
                 val message = when {
                     summary.calendarsSynced > 0 ->
-                        "Synced ${summary.calendarsSynced} Google calendar(s) & ${summary.eventsSynced} events from phone"
+                        "Synced ${summary.calendarsSynced} calendar(s) & ${summary.eventsSynced} events"
                     silentIfEmpty -> null
-                    else -> "Calendar access granted — no visible calendars found on device."
+                    else -> "Calendar access granted — no calendars found for the selected account(s)."
                 }
                 _localState.update {
                     it.copy(

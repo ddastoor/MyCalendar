@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.CalendarViewMode
 import com.example.data.model.ThemeMode
@@ -37,6 +38,7 @@ class UserPreferencesRepository(private val context: Context) : UserPreferencesS
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color_enabled")
         val AUTO_FOCUS_DND = booleanPreferencesKey("auto_focus_dnd")
         val CONNECTED_EMAIL = stringPreferencesKey("connected_email")
+        val SELECTED_CALENDAR_ACCOUNTS = stringSetPreferencesKey("selected_calendar_accounts")
         val LAST_SYNC = longPreferencesKey("last_sync_epoch_millis")
     }
 
@@ -56,6 +58,7 @@ class UserPreferencesRepository(private val context: Context) : UserPreferencesS
             dynamicColorEnabled = prefs[Keys.DYNAMIC_COLOR] ?: true,
             autoFocusDnd = prefs[Keys.AUTO_FOCUS_DND] ?: true,
             connectedEmail = prefs[Keys.CONNECTED_EMAIL],
+            selectedCalendarAccounts = prefs[Keys.SELECTED_CALENDAR_ACCOUNTS] ?: emptySet(),
             lastSyncEpochMillis = prefs[Keys.LAST_SYNC]
         )
     }
@@ -77,6 +80,7 @@ class UserPreferencesRepository(private val context: Context) : UserPreferencesS
                 dynamicColorEnabled = prefs[Keys.DYNAMIC_COLOR] ?: true,
                 autoFocusDnd = prefs[Keys.AUTO_FOCUS_DND] ?: true,
                 connectedEmail = prefs[Keys.CONNECTED_EMAIL],
+                selectedCalendarAccounts = prefs[Keys.SELECTED_CALENDAR_ACCOUNTS] ?: emptySet(),
                 lastSyncEpochMillis = prefs[Keys.LAST_SYNC]
             )
             val updated = transform(current)
@@ -94,6 +98,7 @@ class UserPreferencesRepository(private val context: Context) : UserPreferencesS
             } else {
                 prefs.remove(Keys.CONNECTED_EMAIL)
             }
+            prefs[Keys.SELECTED_CALENDAR_ACCOUNTS] = updated.selectedCalendarAccounts
             if (updated.lastSyncEpochMillis != null) {
                 prefs[Keys.LAST_SYNC] = updated.lastSyncEpochMillis
             } else {

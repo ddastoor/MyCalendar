@@ -24,6 +24,13 @@ private const val TAG = "DeviceCalendarSync"
 const val DEVICE_CALENDAR_PREFIX = "device_cal:"
 const val DEVICE_EVENT_REMOTE_PREFIX = "device:"
 
+data class DeviceCalendarAccount(
+    val accountName: String,
+    val accountType: String,
+    val calendarCount: Int,
+    val isGoogle: Boolean
+)
+
 data class DeviceCalendarSnapshot(
     val calendars: List<CalendarSource>,
     val events: List<CalendarEvent>,
@@ -33,7 +40,10 @@ data class DeviceCalendarSnapshot(
 interface DeviceCalendarSyncGateway {
     fun hasReadPermission(): Boolean
     fun hasWritePermission(): Boolean
+    fun discoverAccounts(): List<DeviceCalendarAccount>
     fun readCalendarsAndEvents(
+        allowedAccounts: Set<String>? = null,
+        primaryAccount: String? = null,
         daysBack: Long = 60,
         daysAhead: Long = 120
     ): DeviceCalendarSnapshot
@@ -54,7 +64,48 @@ class AndroidDeviceCalendarSyncManager(
         ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) ==
             PackageManager.PERMISSION_GRANTED
 
+    override fun discoverAccounts(): List<DeviceCalendarAccount> {
+        if (!hasReadPermission()) return emptyList()
+        val projection = arrayOf(
+            CalendarContract.Calendars.ACCOUNT_NAME,
+            CalendarContract.Calendars.ACCOUNT_TYPE,
+            CalendarContract.Calendars.DELETED
+        )
+        val countsByAccount = linkedMapOf<String, Pair<String, Int>>()
+        runCatching {
+            context.contentResolver.query(
+                CalendarContract.Calendars.CONTENT_URI,
+                projection,
+                "${CalendarContract.Calendars.DELETED} != 1",
+                null,
+                "${CalendarContract.Calendars.IS_PRIMARY} DESC, ${CalendarContract.Calendars.ACCOUNT_NAME} ASC"
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val accountName = cursor.getString(0)?.trim().orEmpty()
+                    val accountType = cursor.getString(1)?.trim().orEmpty()
+                    if (accountName.isBlank()) continue
+                    val prev = countsByAccount[accountName]
+                    countsByAccount[accountName] = accountType to ((prev?.second ?: 0) + 1)
+                }
+            }
+        }.onFailure { Log.e(TAG, "Failed discovering calendar accounts", it) }
+
+        return countsByAccount.entries
+            .map { (name, pair) ->
+                val (type, count) = pair
+                DeviceCalendarAccount(
+                    accountName = name,
+                    accountType = type,
+                    calendarCount = count,
+                    isGoogle = type.equals("com.google", ignoreCase = true)
+                )
+            }
+            .sortedWith(compareByDescending<DeviceCalendarAccount> { it.isGoogle }.thenBy { it.accountName.lowercase() })
+    }
+
     override fun readCalendarsAndEvents(
+        allowedAccounts: Set<String>?,
+        primaryAccount: String?,
         daysBack: Long,
         daysAhead: Long
     ): DeviceCalendarSnapshot {
@@ -63,6 +114,11 @@ class AndroidDeviceCalendarSyncManager(
         }
         val resolver = context.contentResolver
         val zone = ZoneId.systemDefault()
+        val allowedNormalized = allowedAccounts
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            ?.takeIf { it.isNotEmpty() }
 
         val calendars = mutableListOf<CalendarSource>()
         val rawCalendarMeta = mutableMapOf<Long, CalendarSource>()
@@ -81,34 +137,49 @@ class AndroidDeviceCalendarSyncManager(
             CalendarContract.Calendars.CALENDAR_TIME_ZONE
         )
 
+        val selection = if (allowedNormalized != null) {
+            "${CalendarContract.Calendars.DELETED} != 1"
+        } else {
+            "${CalendarContract.Calendars.DELETED} != 1 AND ${CalendarContract.Calendars.VISIBLE} = 1"
+        }
+
         runCatching {
             resolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
                 calProjection,
-                "${CalendarContract.Calendars.VISIBLE} = 1",
+                selection,
                 null,
                 "${CalendarContract.Calendars.IS_PRIMARY} DESC, ${CalendarContract.Calendars._ID} ASC"
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
                     val calId = cursor.getLong(0)
                     val displayName = cursor.getString(1)?.takeIf { it.isNotBlank() } ?: "Calendar"
-                    val accountName = cursor.getString(2).orEmpty()
-                    val accountType = cursor.getString(3).orEmpty()
-                    val ownerAccount = cursor.getString(4).orEmpty()
+                    val accountName = cursor.getString(2)?.trim().orEmpty()
+                    val accountType = cursor.getString(3)?.trim().orEmpty()
+                    val ownerAccount = cursor.getString(4)?.trim().orEmpty()
                     val colorInt = cursor.getInt(5)
-                    val isVisible = cursor.getInt(6) == 1
+                    val isVisibleOnDevice = cursor.getInt(6) == 1
                     val isPrimaryFlag = cursor.getInt(7) == 1
                     val tz = cursor.getString(8)?.takeIf { it.isNotBlank() } ?: zone.id
 
-                    val isGoogleAccount = accountType.equals("com.google", ignoreCase = true)
-                    val looksPrimaryGoogle = isGoogleAccount &&
-                        (isPrimaryFlag || (accountName.isNotBlank() && accountName.equals(ownerAccount, ignoreCase = true)))
+                    if (allowedNormalized != null && accountName.lowercase() !in allowedNormalized) {
+                        continue
+                    }
 
-                    val isPrimary = !primaryAssigned && (looksPrimaryGoogle || isPrimaryFlag)
+                    val isGoogleAccount = accountType.equals("com.google", ignoreCase = true)
+                    val matchesChosenPrimary = primaryAccount != null &&
+                        accountName.equals(primaryAccount, ignoreCase = true)
+                    val looksPrimaryForAccount = isPrimaryFlag ||
+                        (accountName.isNotBlank() && accountName.equals(ownerAccount, ignoreCase = true))
+
+                    val isPrimary = !primaryAssigned && when {
+                        primaryAccount != null -> matchesChosenPrimary && looksPrimaryForAccount
+                        else -> (isGoogleAccount && looksPrimaryForAccount) || isPrimaryFlag
+                    }
                     if (isPrimary) {
                         primaryAssigned = true
-                        if (accountName.contains("@")) primaryGoogleEmail = accountName
-                    } else if (primaryGoogleEmail == null && isGoogleAccount && accountName.contains("@")) {
+                        if (accountName.isNotBlank()) primaryGoogleEmail = accountName
+                    } else if (primaryGoogleEmail == null && accountName.isNotBlank()) {
                         primaryGoogleEmail = accountName
                     }
 
@@ -117,7 +188,7 @@ class AndroidDeviceCalendarSyncManager(
                         name = displayName,
                         accountEmail = accountName.ifBlank { "Device Calendar" },
                         colorId = nearestPaletteColorId(colorInt),
-                        isVisible = isVisible,
+                        isVisible = if (allowedNormalized != null) true else isVisibleOnDevice,
                         isPrimary = isPrimary,
                         timeZone = tz
                     )
@@ -128,10 +199,15 @@ class AndroidDeviceCalendarSyncManager(
         }.onFailure { Log.e(TAG, "Failed querying Android CalendarContract.Calendars", it) }
 
         if (calendars.isNotEmpty() && calendars.none { it.isPrimary }) {
-            val first = calendars[0].copy(isPrimary = true)
-            calendars[0] = first
-            val rawId = first.id.removePrefix(DEVICE_CALENDAR_PREFIX).toLongOrNull()
-            if (rawId != null) rawCalendarMeta[rawId] = first
+            val preferredIdx = if (primaryAccount != null) {
+                calendars.indexOfFirst { it.accountEmail.equals(primaryAccount, ignoreCase = true) }
+                    .takeIf { it >= 0 } ?: 0
+            } else 0
+            val promoted = calendars[preferredIdx].copy(isPrimary = true)
+            calendars[preferredIdx] = promoted
+            val rawId = promoted.id.removePrefix(DEVICE_CALENDAR_PREFIX).toLongOrNull()
+            if (rawId != null) rawCalendarMeta[rawId] = promoted
+            primaryGoogleEmail = promoted.accountEmail
         }
 
         val startMillis = LocalDate.now().minusDays(daysBack).atStartOfDay(zone).toInstant().toEpochMilli()
@@ -208,8 +284,6 @@ class AndroidDeviceCalendarSyncManager(
                             startEpochMillis = beginMs,
                             endEpochMillis = endMs,
                             isAllDay = isAllDay,
-                            // Instances already expands recurrences across the window, so keep recurrenceRule null
-                            // on expanded instances to avoid double-expanding in ProductivityEngine.
                             recurrenceRule = null,
                             eventType = eventType,
                             colorId = if (displayColor != 0) nearestPaletteColorId(displayColor) else calSource.colorId,
@@ -266,7 +340,6 @@ class AndroidDeviceCalendarSyncManager(
             } else {
                 val insertedUri = resolver.insert(CalendarContract.Events.CONTENT_URI, values)
                 val newId = insertedUri?.lastPathSegment?.toLongOrNull() ?: return@runCatching null
-                // Insert attendees if provided
                 event.attendees.forEach { attendee ->
                     val attValues = ContentValues().apply {
                         put(CalendarContract.Attendees.EVENT_ID, newId)
@@ -307,7 +380,7 @@ class AndroidDeviceCalendarSyncManager(
             context.contentResolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
                 projection,
-                "${CalendarContract.Calendars.VISIBLE} = 1",
+                "${CalendarContract.Calendars.DELETED} != 1",
                 null,
                 "${CalendarContract.Calendars.IS_PRIMARY} DESC, ${CalendarContract.Calendars._ID} ASC"
             )?.use { cursor ->

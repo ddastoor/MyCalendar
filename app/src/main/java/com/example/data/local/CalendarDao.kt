@@ -38,6 +38,12 @@ interface CalendarDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertEvents(events: List<CalendarEventEntity>)
 
+    @Query("DELETE FROM calendar_sources WHERE id LIKE 'device_cal:%'")
+    suspend fun deleteAllDeviceCalendars()
+
+    @Query("DELETE FROM calendar_events WHERE id LIKE 'device_ev_%'")
+    suspend fun deleteAllDeviceEvents()
+
     @Query("DELETE FROM calendar_events WHERE id = :eventId")
     suspend fun deleteEventById(eventId: String)
 

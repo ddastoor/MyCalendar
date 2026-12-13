@@ -63,6 +63,25 @@ class MainActivity : ComponentActivity() {
         )[MyCalendarViewModel::class.java]
     }
 
+    private fun handleAuthResult(result: GoogleAuthResult) {
+        when (result) {
+            is GoogleAuthResult.Authorized -> {
+                calendarViewModel.onGoogleAuthorized(result.accessToken, result.accountEmail)
+            }
+            is GoogleAuthResult.SigningMismatch -> {
+                calendarViewModel.showOAuthSigningDiagnostic(
+                    statusCode = result.statusCode,
+                    actualSha1 = result.actualSha1,
+                    expectedSha1 = result.expectedSha1
+                )
+            }
+            is GoogleAuthResult.Error -> {
+                calendarViewModel.showSnackbar(result.message)
+            }
+            is GoogleAuthResult.NeedsConsent -> Unit
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -75,12 +94,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             val scope = rememberCoroutineScope()
 
-            // Automatically sync the phone's default Google Calendar on startup if permission is granted
+            // Automatically sync previously chosen accounts on startup if permission is already granted
             LaunchedEffect(Unit) {
                 val hasRead = deviceCalendarSync.hasReadPermission()
                 calendarViewModel.onDeviceCalendarPermissionChanged(
                     granted = hasRead,
-                    triggerSync = hasRead
+                    triggerSync = hasRead,
+                    promptAccountPicker = false
                 )
             }
 
@@ -90,17 +110,20 @@ class MainActivity : ComponentActivity() {
                 val readGranted = permissions[Manifest.permission.READ_CALENDAR] == true ||
                     deviceCalendarSync.hasReadPermission()
                 if (readGranted) {
+                    // Always open Account Picker right after permission is granted so user picks account(s)
                     calendarViewModel.onDeviceCalendarPermissionChanged(
                         granted = true,
-                        triggerSync = true
+                        triggerSync = false,
+                        promptAccountPicker = true
                     )
                 } else {
                     calendarViewModel.onDeviceCalendarPermissionChanged(
                         granted = false,
-                        triggerSync = false
+                        triggerSync = false,
+                        promptAccountPicker = false
                     )
                     calendarViewModel.showSnackbar(
-                        "Allow Calendar access to sync your default Google Calendar."
+                        "Allow Calendar access to choose and sync your Google Calendar accounts."
                     )
                 }
             }
@@ -109,22 +132,18 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.StartIntentSenderForResult()
             ) { activityResult ->
                 if (activityResult.resultCode == Activity.RESULT_OK) {
-                    when (val parsed = authManager.parseAuthorizationResult(this, activityResult.data)) {
-                        is GoogleAuthResult.Authorized -> {
-                            calendarViewModel.onGoogleAuthorized(parsed.accessToken, parsed.accountEmail)
-                        }
-                        is GoogleAuthResult.Error -> {
-                            calendarViewModel.showSnackbar(parsed.message)
-                        }
-                        is GoogleAuthResult.NeedsConsent -> Unit
-                    }
+                    handleAuthResult(authManager.parseAuthorizationResult(this, activityResult.data))
                 } else {
-                    val detail = activityResult.data?.let {
-                        (authManager.parseAuthorizationResult(this, it) as? GoogleAuthResult.Error)?.message
+                    val parsed = activityResult.data?.let {
+                        authManager.parseAuthorizationResult(this, it)
                     }
-                    calendarViewModel.showSnackbar(
-                        detail ?: "Google Workspace OAuth was cancelled. Use Sync Google Calendar to sync your phone's default Google Calendar directly."
-                    )
+                    if (parsed is GoogleAuthResult.SigningMismatch) {
+                        handleAuthResult(parsed)
+                    } else if (parsed is GoogleAuthResult.Error) {
+                        calendarViewModel.showSnackbar(parsed.message)
+                    } else {
+                        calendarViewModel.showSnackbar("Google Workspace sign-in was cancelled.")
+                    }
                 }
             }
 
@@ -132,9 +151,11 @@ class MainActivity : ComponentActivity() {
                 viewModel = calendarViewModel,
                 onConnectOrSyncCalendar = {
                     if (deviceCalendarSync.hasReadPermission()) {
+                        // Pop up the Account Picker so the user can choose which Google account(s) to sync
                         calendarViewModel.onDeviceCalendarPermissionChanged(
                             granted = true,
-                            triggerSync = true
+                            triggerSync = false,
+                            promptAccountPicker = true
                         )
                     } else {
                         calendarPermissionLauncher.launch(
@@ -148,16 +169,11 @@ class MainActivity : ComponentActivity() {
                 onRequestGoogleAuthorization = {
                     scope.launch {
                         when (val result = authManager.requestAuthorization(this@MainActivity)) {
-                            is GoogleAuthResult.Authorized -> {
-                                calendarViewModel.onGoogleAuthorized(result.accessToken, result.accountEmail)
-                            }
                             is GoogleAuthResult.NeedsConsent -> {
                                 val req = IntentSenderRequest.Builder(result.pendingIntent.intentSender).build()
                                 authConsentLauncher.launch(req)
                             }
-                            is GoogleAuthResult.Error -> {
-                                calendarViewModel.showSnackbar(result.message)
-                            }
+                            else -> handleAuthResult(result)
                         }
                     }
                 }
