@@ -27,19 +27,27 @@ jobs:
           echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "apk=MyCalendar-v$VERSION_NAME.apk" >> "$GITHUB_OUTPUT"
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+        run: |
+          set +o pipefail
+          SDKMANAGER_BIN="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER_BIN" ]; then
+            SDKMANAGER_BIN="$(command -v sdkmanager || true)"
+          fi
+          if [ -n "$SDKMANAGER_BIN" ]; then
+            yes | "$SDKMANAGER_BIN" --licenses > /dev/null 2>&1 || true
+          fi
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
@@ -62,22 +70,17 @@ jobs:
 
       - name: Run unit & headless Robolectric UI tests
         run: |
-          GRADLE_ARGS="-PappVersionCode=${{ steps.version.outputs.code }} -PappVersionName=${{ steps.version.outputs.name }} --no-daemon"
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew :app:testDebugUnitTest $GRADLE_ARGS
-          else
-            gradle :app:testDebugUnitTest $GRADLE_ARGS
-          fi
+          gradle :app:testDebugUnitTest \
+            -PappVersionCode="${{ steps.version.outputs.code }}" \
+            -PappVersionName="${{ steps.version.outputs.name }}" \
+            --no-daemon --no-configuration-cache
 
       - name: Build versioned APK
         run: |
-          GRADLE_ARGS="-PappVersionCode=${{ steps.version.outputs.code }} -PappVersionName=${{ steps.version.outputs.name }} --no-daemon"
-          if [ -f ./gradlew ]; then
-            ./gradlew :app:assembleDebug $GRADLE_ARGS
-          else
-            gradle :app:assembleDebug $GRADLE_ARGS
-          fi
+          gradle :app:assembleDebug \
+            -PappVersionCode="${{ steps.version.outputs.code }}" \
+            -PappVersionName="${{ steps.version.outputs.name }}" \
+            --no-daemon --no-configuration-cache
           cp app/build/outputs/apk/debug/app-debug.apk "${{ steps.version.outputs.apk }}"
 
       - name: Upload APK workflow artifact
