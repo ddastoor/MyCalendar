@@ -1,0 +1,104 @@
+name: Build & Release MyCalendar APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build & Publish Versioned APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute unified release version
+        id: version
+        run: |
+          VERSION_CODE="${{ github.run_number }}"
+          VERSION_NAME="1.0.${{ github.run_number }}"
+          echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk=MyCalendar-v$VERSION_NAME.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Prepare debug signing keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit & headless Robolectric UI tests
+        run: |
+          GRADLE_ARGS="-PappVersionCode=${{ steps.version.outputs.code }} -PappVersionName=${{ steps.version.outputs.name }} --no-daemon"
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:testDebugUnitTest $GRADLE_ARGS
+          else
+            gradle :app:testDebugUnitTest $GRADLE_ARGS
+          fi
+
+      - name: Build versioned APK
+        run: |
+          GRADLE_ARGS="-PappVersionCode=${{ steps.version.outputs.code }} -PappVersionName=${{ steps.version.outputs.name }} --no-daemon"
+          if [ -f ./gradlew ]; then
+            ./gradlew :app:assembleDebug $GRADLE_ARGS
+          else
+            gradle :app:assembleDebug $GRADLE_ARGS
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk "${{ steps.version.outputs.apk }}"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyCalendar-${{ steps.version.outputs.tag }}-apk
+          path: ${{ steps.version.outputs.apk }}
+
+      - name: Publish versioned GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          APK="${{ steps.version.outputs.apk }}"
+          NOTES="MyCalendar $TAG (versionCode ${{ steps.version.outputs.code }}) from commit ${{ github.sha }}. Download **$APK** directly on your Pixel or Android phone and tap to install."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "MyCalendar $TAG" --notes "$NOTES" --latest
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "MyCalendar $TAG" \
+              --notes "$NOTES" \
+              --latest
+          fi
