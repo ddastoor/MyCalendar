@@ -1,0 +1,6 @@
+{
+  "name": "MyCalendar",
+  "description": "A Material You Google Calendar app with Google Calendar & Tasks API sync, Gemini AI smart scheduling, auto-buffers, focus protection, meeting prep hub, and time analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
